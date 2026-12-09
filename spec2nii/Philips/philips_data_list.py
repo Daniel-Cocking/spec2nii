@@ -26,13 +26,15 @@ index_headers = ['typ', 'mix', 'dyn', 'card', 'echo', 'loca',
                  'chan', 'extr1', 'extr2', 'kx', 'ky', 'kz',
                  'aver', 'sign', 'rf', 'grad', 'enc', 'rtop',
                  'rr', 'size', 'offset']
-indices = ['chan', 'aver', 'dyn', 'card', 'echo', 'loca', 'extr1', 'extr2']
+indices = ['chan', 'aver', 'dyn', 'card', 'echo', 'loca', 
+           'extr1', 'extr2', 'kx', 'ky', 'kz']
 
 defaults = {'chan': 'DIM_COIL',
             'aver': 'DIM_DYN',
             'dyn': 'DIM_DYN',
             'echo': 'DIM_INDIRECT_0'}
 
+skipped_indices = ['kx', 'ky', 'kz']
 
 class TooManyDimError(Exception):
     pass
@@ -40,7 +42,7 @@ class TooManyDimError(Exception):
 
 def read_data_list_pair(data_file, list_file, aux_file, special_case=None):
 
-    df, num_dict, coord_dict, os_dict = _read_list(list_file)
+    df, num_dict, coord_dict, os_dict, res_dict = _read_list(list_file)
     sorted_data_dict = _read_data(data_file, df)
 
     if aux_file.suffix.lower() == '.spar':
@@ -74,7 +76,7 @@ def read_data_list_pair(data_file, list_file, aux_file, special_case=None):
 
     data_out = []
     name_out = []
-    for data_type in sorted_data_dict:
+    for n_type, data_type in enumerate(sorted_data_dict):
         data = sorted_data_dict[data_type]
         name = data_type
 
@@ -86,10 +88,10 @@ def read_data_list_pair(data_file, list_file, aux_file, special_case=None):
                 kept_ind.append(ii)
 
         out_data = data.squeeze()
-        if len(kept_ind) > 3:
-            raise TooManyDimError('Number of additional dimensions > 3.'
-                                  f' Dimensions are {kept_ind} with shape {out_data.shape[1:]}.'
-                                  ' NIFTI-MRS can only handle three dynamic dimensions. Unsure how to proceed.')
+        # if len(kept_ind) > 3:
+        #     raise TooManyDimError('Number of additional dimensions > 3.'
+        #                           f' Dimensions are {kept_ind} with shape {out_data.shape[1:]}.'
+        #                           ' NIFTI-MRS can only handle three dynamic dimensions. Unsure how to proceed.')
 
         # Special cases
         if data_type == 'STD_0'\
@@ -155,17 +157,27 @@ def read_data_list_pair(data_file, list_file, aux_file, special_case=None):
                         idx,
                         defaults[ki],
                         info=f'data/list dim {ki}')
-                else:
+                elif ki not in skipped_indices:
                     meta.set_dim_info(
                         idx,
                         f'DIM_USER_{unknown_counter}',
                         info=f'data/list dim {ki}')
                     unknown_counter += 1
 
-        # Insert spatial dimensions
-        out_data = out_data.reshape((1, 1, 1) + out_data.shape)
+        # # Insert spatial dimensionse)
+        if data_type == 'NOI':
+            out_data = out_data.reshape((1, 1, 1) + out_data.shape)
+        else:
+            out_data = out_data.reshape(res_dict["X-resolution"][n_type-1], 
+                                        res_dict["Y-resolution"][n_type-1], 
+                                        1, 
+                                        res_dict["F-resolution"][n_type-1],
+                                        df["chan"].max() + 1,
+                                        num_dict["signal_averages"][n_type-1])
         # Apply conjugate
         out_data = out_data.conj()
+        # print(f'len(out_data): {len(out_data)}')
+        # print(f'out_data.shape: {out_data.shape}')
 
         data_out.append(gen_nifti_mrs_hdr_ext(out_data, dwelltime, meta, orientation.Q44, no_conj=True))
         name_out.append(name)
@@ -220,7 +232,7 @@ def _read_data(data_file, df):
         if key == 'NOI':
             continue
         keyparts = key.split('_')
-        cdf = df[df.typ == keyparts[0]][df.mix == int(keyparts[1])]
+        cdf = df[(df.typ == keyparts[0]) & (df.mix == int(keyparts[1]))] # To stope Boolean series key error
         used_df = cdf[indices].loc[:, cdf[indices].max() > 0]
         used_col_indices = [indices.index(col) for col in used_df.columns]
         for idx, col_idx in enumerate(used_col_indices):
@@ -235,6 +247,7 @@ def _read_list(list_file):
     num_dict = {}
     coord_dict = {}
     os_dict = {}
+    res_dict = {}
     index_array = []
 
     n_mixes = 1
@@ -275,13 +288,26 @@ def _read_list(list_file):
                     if matched[3] not in os_dict:
                         os_dict[matched[3]] = np.zeros((n_mixes, n_echoes), dtype=float)
                     os_dict[matched[3]][int(matched[1]), int(matched[2])] = int(matched[4])
+                elif '-resolution' in line:
+                    matched = re.search(
+                        r'(\d+)\s+(\d+)\s+\d+\s+([a-zA-Z]+-resolution)\s+:\s+(\d+)',
+                        line,
+                        flags=re.IGNORECASE)
+                    if matched[3] not in res_dict:
+                        res_dict[matched[3]] = np.zeros((n_mixes), dtype=int)
+                    res_dict[matched[3]][int(matched[1])] = int(matched[4])
+
                 elif any(opt in line for opt in index_options):
                     index_array.append(pd.Series(line.split(), index=index_headers))
 
     df = pd.concat(index_array, axis=1).T
     df[index_headers[1:]] = df[index_headers[1:]].apply(pd.to_numeric)
 
-    return df, num_dict, coord_dict, os_dict
+    df['kx'] = df['kx'] - coord_dict['kx_range'][df['mix'], df['echo'], 0]
+    df['ky'] = df['ky'] - coord_dict['ky_range'][df['mix'], df['echo'], 0]
+    # df['kz'] = df['kz'] - coord_dict['kz_range'][df['mix'], df['echo'], 0]
+
+    return df, num_dict, coord_dict, os_dict, res_dict
 
 
 # Special cases
